@@ -198,7 +198,14 @@ m_init_drain_cb (FpiUsbTransfer *transfer,
       if (!g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
         fp_dbg ("Init drain ended with: %s", error->message);
       g_clear_error (&error);
-      fpi_ssm_next_state (ssm);
+      /* On initial drain, if sensor was already clean (0 stale bytes), skip
+       * sending an idle SLEEP (0x02) which can trigger USB re-enumeration. */
+      if (fpi_ssm_get_cur_state (ssm) == M_INIT_FLUSH_DRAIN &&
+          self->drain_reads == 0 &&
+          self->init_retries == 0)
+        fpi_ssm_jump_to_state (ssm, M_INIT_SEND_QUERY);
+      else
+        fpi_ssm_next_state (ssm);
       return;
     }
 
@@ -827,11 +834,7 @@ m_loop_state (FpiSsm *ssm, FpDevice *dev)
     case M_LOOP_INIT_SEND:
       if (!self->need_init)
         {
-          /* On first scan right after activate(), arm SCAN immediately with zero delay */
-          if (self->first_scan)
-            fpi_ssm_jump_to_state (ssm, M_LOOP_SCAN_SEND);
-          else
-            fpi_ssm_jump_to_state (ssm, M_LOOP_SLEEP);
+          fpi_ssm_jump_to_state (ssm, M_LOOP_SLEEP);
           break;
         }
       usb_send_out (dev, ssm, CS9711_FP_CMD_TYPE_INIT, m_loop_init_send_cb, NULL);
