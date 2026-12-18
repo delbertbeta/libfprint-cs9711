@@ -1,11 +1,54 @@
 
-# Proposal fork for support of Chipsailing CS9711Fingprint
+# libfprint-cs9711 (Enhanced Chipsailing CS9711 Driver & Matcher)
 
-This is a continuation of @ddlsmurf's [Chipsailing CS9711 driver](https://github.com/ddlsmurf/libfprint-CS9711). The purpose of this fork is to maintain the CS9711 driver by regularly rebasing its code and the underlying [sigfm MR](https://gitlab.freedesktop.org/libfprint/libfprint/-/merge_requests/530) onto subsequent libfprint releases until both are merged upstream. Bug reports for the driver code itself and contributions (including distribution specific installation instructions) are welcome.
+An enhanced `libfprint` fork for the **Chipsailing CS9711** (`2541:0236` / `2541:9711`) small-area capacitive fingerprint sensor (`68×118`, 500 DPI), with OpenCV 4 & OpenCV 5 support.
 
-**No garantees are made by this author as to the validity and security of this code,
-while this author is very happy with the result, it should not be used for anything
-serious without serious testing.**
+## Upstream Lineage & Credits
+
+This repository is forked from and builds directly upon the community effort around CS9711 and `libfprint`:
+- Upstream [`libfprint`](https://gitlab.freedesktop.org/libfprint/libfprint) & [SIGFM MR !530](https://gitlab.freedesktop.org/libfprint/libfprint/-/merge_requests/530) (LGPL-2.1-or-later)
+- [`thankarezos/libfprint-CS9711`](https://github.com/thankarezos/libfprint-CS9711) (`cs9711-rebase` base)
+- [`archeYR/libfprint-CS9711`](https://github.com/archeYR/libfprint-CS9711) (successor to [`ddlsmurf/libfprint-CS9711`](https://github.com/ddlsmurf/libfprint-CS9711)) and community PRs/issues `#3`, `#13`, `#14`, `#16`
+- Press-loop settling and USB re-enumeration findings from [`cwt/libfprint-CS9711`](https://github.com/cwt/libfprint-CS9711) and [`wl2776/libfprint-CS9711`](https://github.com/wl2776/libfprint-CS9711)
+
+## Key Improvements
+
+### 1. Driver Stability & Always-On Lock Screen Support (`cs9711.c`, `fp-print.c`)
+- **No spurious overheating timeouts (`temp_hot_seconds = -1`)**: Disables `libfprint`'s default 180 s software timer model so always-on lock screens (Noctalia, greetd, GDM, KDE, etc.) no longer hit `Device disabled to prevent overheating`.
+- **Fully asynchronous USB Bulk OUT**: Replaces synchronous bulk OUT calls with async transfers, eliminating `fprintd` deadlocks during mid-operation cancellations.
+- **Clean deactivation & zero USB re-enumeration**: Drains stale IN bytes on activation, avoids interrupting in-flight 8-byte `INIT` handshakes, and avoids sending idle `0x02` sleep commands on teardown.
+- **Press-loop with Frame Settling & Quality Gate**:
+  - `0 ms` delay on initial scan (replaces the `1500 ms` startup wait).
+  - Skips blurred/partial first-contact landing frames and selects the steadiest full-contact frame (~180–350 ms), with a quality-checked fallback for quick taps.
+  - Rejects blank/partial accidental touches (`FP_DEVICE_RETRY_CENTER_FINGER`) without consuming PAM retry attempts or polluting enrolled templates.
+- **`fp_print_equal()` SIGFM guard**: Prevents `g_assert_not_reached()` crashes on `FPI_PRINT_SIGFM` prints.
+
+### 2. Enhanced Recognition Matcher (`sigfm.cpp`, `img-info.hpp`)
+Replaces the buggy stock SIGFM matcher (`match::operator<` duplicate-dropping bug + unbounded $O(n^4)$ pair check) with a fast, deterministic 2-stage pipeline (~3 ms extract, ~3.7 ms/pair):
+1. **Foreground ROI mask**: Suppresses bright unpressed air areas and 1–2 px sensor border artifacts.
+2. **Local contrast normalization + CLAHE + 2× bicubic upscaling**: Normalizes dry, wet, and heavy-pressure captures into a uniform ridge representation.
+3. **RootSIFT + Spatial-Exclusion Distinctiveness Ratio**: Prevents SIFT multi-scale duplicates from suppressing genuine minutiae while rejecting repetitive parallel ridge points.
+4. **Top-K 2D Rigid Pose + Kabsch Refinement + Dense Ridge NCC + 8-Direction Peak Sharpness**: Stores a compact `int8` bandpass ridge map (~8 KB/frame, `-128` sentinel for background mask) and verifies sub-pixel aligned ridge correlation and peak sharpness to prevent parallel-stripe false accepts.
+
+> **Breaking template format change**: Templates use magic `REV5` (`0x52455635`) and are not compatible with stock SIGFM templates. Run `fprintd-delete "$USER"` and `fprintd-enroll` (20 touches) after upgrading.
+
+## Build & Install
+
+```bash
+meson setup build \
+  -Ddrivers=cs9711 \
+  -Dudev_rules=disabled -Dudev_hwdb=disabled \
+  -Ddoc=false -Dinstalled-tests=false -Dgtk-examples=false \
+  -Dintrospection=false
+meson compile -C build
+./build/libfprint/sigfm/sigfm-tests
+meson test -C build --no-rebuild fpi-device fpi-ssm fpi-assembling
+sudo meson install -C build
+```
+
+> Supports both `opencv4` and `opencv5` automatically via pkg-config.
+
+**No warranty or security guarantee is provided; evaluate FAR/FRR on your own hardware before relying on biometric authentication for sensitive use cases.**
 
 # Original `README.md` left below
 <hr />
