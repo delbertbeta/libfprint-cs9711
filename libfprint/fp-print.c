@@ -628,6 +628,14 @@ fp_print_equal (FpPrint *self, FpPrint *other)
 
       return TRUE;
     }
+  else if (self->type == FPI_PRINT_SIGFM)
+    {
+      if (self == other)
+        return TRUE;
+
+      g_warning ("fp_print_equal() called on FPI_PRINT_SIGFM; use fpi_print_sigfm_match() instead");
+      return FALSE;
+    }
   else
     {
       g_assert_not_reached ();

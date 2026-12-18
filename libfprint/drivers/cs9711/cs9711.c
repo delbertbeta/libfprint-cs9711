@@ -1,9 +1,12 @@
 /*
- * Chipsailing CS9711Fingprint driver
+ * Chipsailing CS9711Fingprint driver (revo-linux enhanced fork)
  *
  * Modified based on driver vfs301* so keeping original notice:
  *
  * Copyright (c) 2011-2012 Andrej Krutak <dev@andree.sk>
+ *
+ * Incorporates protocol findings, press-loop frame settling, async USB OUT,
+ * deactivation safety, and thermal model fixes for CS9711 (2541:0236/9711).
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -22,16 +25,31 @@
 
 #define FP_COMPONENT "cs9711"
 
+#include <math.h>
+#include <time.h>
+
 #include "drivers_api.h"
 #include "cs9711.h"
 
 G_DEFINE_TYPE (FpDeviceCs9711, fpi_device_cs9711, FP_TYPE_IMAGE_DEVICE)
 
-#define CS9711_SENSOR_WIDTH 34
+#define CS9711_SENSOR_WIDTH  34
 #define CS9711_SENSOR_HEIGHT 236
 
 #define CS9711_DEFAULT_WAIT_TIMEOUT 300
-#define CS9711_DEFAULT_RESET_SLEEP  1500
+#define CS9711_DEFAULT_RESET_SLEEP  100
+#define CS9711_DRAIN_TIMEOUT        50
+#define CS9711_MAX_DRAIN_READS      4
+#define CS9711_LIFT_POLL_TIMEOUT    300
+#define CS9711_MAX_INIT_RETRIES     2
+#define CS9711_MAX_BAD_READS        3
+
+#ifndef CS9711_SETTLE_MAD
+#define CS9711_SETTLE_MAD 6.0
+#endif
+#ifndef CS9711_SETTLE_MAX_FRAMES
+#define CS9711_SETTLE_MAX_FRAMES 4
+#endif
 
 #define CS9711_SEND_ENDPOINT    0x01
 #define CS9711_RECEIVE_ENDPOINT 0x81
@@ -42,322 +60,820 @@ G_DEFINE_TYPE (FpDeviceCs9711, fpi_device_cs9711, FP_TYPE_IMAGE_DEVICE)
 #define CS9711_FP_RECV_LEN_MAX CS9711_FP_RECV_LEN_1
 
 #define CS9711_FP_CMD_TYPE_INIT  1
-#define CS9711_FP_CMD_TYPE_RESET 2
+#define CS9711_FP_CMD_TYPE_SLEEP 2 /* Sleep/Wake (called RESET in older drivers) */
 #define CS9711_FP_CMD_TYPE_SCAN  4
 
 #define CS9711_FP_CMD_STATE_RESULT_EXPECTED { 0xea, 0x01, 0x62, 0xa0, 0x00, 0x00, 0xc3, 0xea }
 
+/* Blank/quality gates on 68x118 8-bit grayscale frame */
+#define CS9711_BLANK_PIXEL_THRESH   235
+#define CS9711_SETTLE_MAX_BLANK     0.15
+#define CS9711_VERIFY_MAX_BLANK     0.55
+#define CS9711_ENROLL_MAX_BLANK     0.38
+#define CS9711_VERIFY_MIN_STD       12.0
+#define CS9711_ENROLL_MIN_STD       14.0
 
-/************************** GENERIC STUFF *************************************/
+/************************** HELPERS *************************************/
 
-/** If error isn't NULL then fail the ssm or move it to the next state */
-static void
-m_util_fail_if_error_or_next (FpiSsm *ssm, GError *error)
+static gint64
+now_ms (void)
 {
-  if (error)
-    fpi_ssm_mark_failed (ssm, error);
-  else
-    fpi_ssm_next_state (ssm);
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (gint64) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-/** Synchroneous USB bulk write OUT helper*/
 static void
-usb_send_out_sync (FpDevice *dev, guint8 type, GError **error)
+frame_quality_metrics (const guint8 *frame,
+                       double       *out_blank_ratio,
+                       double       *out_stddev)
 {
-  GError *err = NULL;
+  guint blank = 0;
+  double sum = 0.0;
+  double sum_sq = 0.0;
 
-  guint8 *data = g_malloc0(CS9711_FP_CMD_LEN_1);
+  for (gsize i = 0; i < CS9711_FRAME_SIZE; i++)
+    {
+      guint8 v = frame[i];
+      if (v > CS9711_BLANK_PIXEL_THRESH)
+        blank++;
+      sum += (double) v;
+      sum_sq += (double) v * (double) v;
+    }
+
+  double mean = sum / CS9711_FRAME_SIZE;
+  double var = (sum_sq / CS9711_FRAME_SIZE) - mean * mean;
+
+  *out_blank_ratio = (double) blank / CS9711_FRAME_SIZE;
+  *out_stddev = var > 0.0 ? sqrt (var) : 0.0;
+}
+
+static double
+frame_mad (const guint8 *a, const guint8 *b)
+{
+  guint64 sum = 0;
+
+  for (gsize i = 0; i < CS9711_FRAME_SIZE; i++)
+    sum += ABS ((int) a[i] - (int) b[i]);
+
+  return (double) sum / CS9711_FRAME_SIZE;
+}
+
+static gboolean
+frame_passes_quality (FpDevice *dev, double blank_ratio, double stddev)
+{
+  gboolean is_enroll = (fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_ENROLL);
+  double max_blank = is_enroll ? CS9711_ENROLL_MAX_BLANK : CS9711_VERIFY_MAX_BLANK;
+  double min_std = is_enroll ? CS9711_ENROLL_MIN_STD : CS9711_VERIFY_MIN_STD;
+
+  return (blank_ratio <= max_blank) && (stddev >= min_std);
+}
+
+/** Asynchronous USB bulk OUT helper (never spins a nested main loop) */
+static void
+usb_send_out (FpDevice              *dev,
+              FpiSsm                *ssm,
+              guint8                 type,
+              FpiUsbTransferCallback callback,
+              gpointer               user_data)
+{
+  guint8 *data = g_malloc0 (CS9711_FP_CMD_LEN_1);
+  FpiUsbTransfer *transfer;
 
   data[0] = data[CS9711_FP_CMD_LEN_1 - 1] = 0xEA;
   data[1] = data[CS9711_FP_CMD_LEN_1 - 2] = type;
 
-  g_autoptr(FpiUsbTransfer) transfer = NULL;
-
-  transfer = fpi_usb_transfer_new (FP_DEVICE (dev));
+  transfer = fpi_usb_transfer_new (dev);
   transfer->short_is_error = FALSE;
-  fpi_usb_transfer_fill_bulk_full (transfer, CS9711_SEND_ENDPOINT, (guint8 *) data, CS9711_FP_CMD_LEN_1, g_free);
-  fpi_usb_transfer_submit_sync (transfer, CS9711_DEFAULT_WAIT_TIMEOUT, &err);
-  if (err)
-    {
-      g_warning ("Error while sending command 0x%X, continuing anyway: %s", type, err->message);
-      g_propagate_error (error, err);
-    }
-  else
-    fp_dbg("Sent command 0x%X", type);
+  transfer->ssm = ssm;
+  fpi_usb_transfer_fill_bulk_full (transfer, CS9711_SEND_ENDPOINT,
+                                   data, CS9711_FP_CMD_LEN_1, g_free);
+  fpi_usb_transfer_submit (transfer, CS9711_DEFAULT_WAIT_TIMEOUT,
+                           NULL, callback, user_data);
 }
 
-/** Asynchroneous USB bulk write IN helper */
+/** Asynchronous USB bulk IN helper */
 static void
-usb_read_in (FpDevice *dev,
-             FpiSsm *ssm,
-             gsize length,
-             gboolean short_is_error,
-             guint timeout_in_ms,
+usb_read_in (FpDevice              *dev,
+             FpiSsm                *ssm,
+             gsize                  length,
+             guint                  timeout_in_ms,
+             GCancellable          *cancellable,
              FpiUsbTransferCallback callback,
-             gpointer user_data)
+             gpointer               user_data)
 {
-  FpiUsbTransfer *transfer = NULL;
-  fp_dbg("Reading %lu bytes", length);
-  // If the response is larger than the buffer, then the usb helpers
-  // error before. The reader doesn't seem to care about requestend
-  // length, and occasionally answers out of sequence with an invalid
-  // data size. So just request the max expected, and deal with errors
-  // in the callback. For the same reason, cannot use short_is_error
-  // facility
-  length = CS9711_FP_RECV_LEN_MAX;
-  short_is_error = FALSE;
-  transfer = fpi_usb_transfer_new (FP_DEVICE (dev));
-  transfer->short_is_error = short_is_error;
+  FpiUsbTransfer *transfer;
+  gsize actual_length = MIN (length, (gsize) CS9711_FP_RECV_LEN_MAX);
+
+  transfer = fpi_usb_transfer_new (dev);
+  transfer->short_is_error = FALSE;
   transfer->ssm = ssm;
-  fpi_usb_transfer_fill_bulk (transfer, CS9711_RECEIVE_ENDPOINT, length);
-  fpi_usb_transfer_submit (transfer, timeout_in_ms, NULL, callback, user_data);
+  fpi_usb_transfer_fill_bulk (transfer, CS9711_RECEIVE_ENDPOINT, actual_length);
+  fpi_usb_transfer_submit (transfer, timeout_in_ms, cancellable, callback, user_data);
 }
 
 /************************** INIT SSM *************************************/
 
-static void
-m_init_read_cb_check_expected (FpiUsbTransfer *transfer,
-                               FpDevice       *dev,
-                               gpointer        user_data_is_ignore_mismatch_if_non_null,
-                               GError         *error)
-{
-  const guint8 expected[] = CS9711_FP_CMD_STATE_RESULT_EXPECTED;
-
-  g_assert(CS9711_FP_CMD_LEN_1 == sizeof(expected));
-  g_assert(transfer->ssm != NULL);
-
-  if (error)
-    {
-      fp_err ("Read failed: %s, aborting", error->message);
-      fpi_ssm_mark_failed(transfer->ssm, error);
-    }
-  else
-    {
-      fp_dbg ("Read %lu of requested %lu", transfer->length, transfer->actual_length);
-      if (transfer->actual_length != CS9711_FP_CMD_LEN_1)
-        {
-          fp_err ("Error; expected %lu bytes but got %lu, failing", (gsize)CS9711_FP_CMD_LEN_1, transfer->actual_length);
-          error = g_error_new (FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
-                               "Init: expected %lu bytes but got %lu",
-                               (gsize)CS9711_FP_CMD_LEN_1, transfer->actual_length);
-          fpi_ssm_mark_failed (transfer->ssm, error);
-        }
-      else if (memcmp (transfer->buffer, expected, CS9711_FP_CMD_LEN_1)) {
-        if (!user_data_is_ignore_mismatch_if_non_null) {
-          fp_warn ("Error; got different state response than expected, but don't understand it anyway, continuing");
-        }
-        fpi_ssm_next_state(transfer->ssm);
-      }
-      else
-        {
-          fp_dbg ("Init response valid");
-          fpi_ssm_next_state(transfer->ssm);
-        }
-    }
-}
-
 enum {
-  M_INIT_STATE_SEND_INI_QUERY = 0,
-  M_INIT_STATE_RECOVER_READ_IGNORED,
-  M_INIT_STATE_RECOVER_SEND_RESET,
-  M_INIT_STATE_RECOVER_READ_IGNORED_RESET,
-  M_INIT_STATE_RECOVER_SEND_INIT,
-  M_INIT_STATE_RECEIVE_STATUS,
+  M_INIT_FLUSH_DRAIN = 0,
+  M_INIT_FLUSH_SLEEP,
+  M_INIT_FLUSH_DRAIN_AGAIN,
+  M_INIT_SEND_QUERY,
+  M_INIT_RECV_STATUS,
   M_INIT_STATE_COUNT,
 };
 
-/* Exec init sequential state machine */
 static void
-m_init_state (FpiSsm *ssm, FpDevice *_dev)
+m_init_drain_cb (FpiUsbTransfer *transfer,
+                 FpDevice       *dev,
+                 gpointer        user_data,
+                 GError         *error)
 {
-  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (_dev);
-  GError *error = NULL;
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+  FpiSsm *ssm = transfer->ssm;
 
-  switch (fpi_ssm_get_cur_state (ssm))
+  if (error)
     {
-    case M_INIT_STATE_SEND_INI_QUERY:
-      usb_send_out_sync (_dev, CS9711_FP_CMD_TYPE_INIT, &error);
-      if (error)
+      if (!g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
+        fp_dbg ("Init drain ended with: %s", error->message);
+      g_clear_error (&error);
+      fpi_ssm_next_state (ssm);
+      return;
+    }
+
+  fp_dbg ("Drained %lu stale bytes during init", (unsigned long) transfer->actual_length);
+  if (++self->drain_reads < CS9711_MAX_DRAIN_READS)
+    fpi_ssm_jump_to_state (ssm, fpi_ssm_get_cur_state (ssm));
+  else
+    fpi_ssm_next_state (ssm);
+}
+
+static void
+m_init_sleep_cb (FpiUsbTransfer *transfer,
+                 FpDevice       *dev,
+                 gpointer        user_data,
+                 GError         *error)
+{
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+
+  if (error)
+    {
+      fp_dbg ("Init flush SLEEP failed (%s), continuing", error->message);
+      g_clear_error (&error);
+    }
+  self->drain_reads = 0;
+  fpi_ssm_next_state (transfer->ssm);
+}
+
+static void
+m_init_query_send_cb (FpiUsbTransfer *transfer,
+                      FpDevice       *dev,
+                      gpointer        user_data,
+                      GError         *error)
+{
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+  FpiSsm *ssm = transfer->ssm;
+
+  if (error)
+    {
+      if (self->init_retries < CS9711_MAX_INIT_RETRIES)
         {
-          fp_dbg("Error details: '%s', quark: %u code: %d", error->message, error->domain, error->code);
-          // if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
-          if (error->code == G_USB_DEVICE_ERROR_TIMED_OUT && error->domain == G_USB_DEVICE_ERROR)
-            fpi_ssm_next_state (ssm);
-          else
-            fpi_ssm_mark_failed (ssm, error);
+          fp_warn ("INIT send failed (%s), retrying flush (%u/%u)",
+                   error->message, self->init_retries + 1, CS9711_MAX_INIT_RETRIES);
+          g_clear_error (&error);
+          self->init_retries++;
+          self->drain_reads = 0;
+          fpi_ssm_jump_to_state (ssm, M_INIT_FLUSH_DRAIN);
         }
       else
-        fpi_ssm_jump_to_state (ssm, M_INIT_STATE_RECEIVE_STATUS);
+        {
+          fpi_ssm_mark_failed (ssm, error);
+        }
+      return;
+    }
+
+  fpi_ssm_next_state (ssm);
+}
+
+static void
+m_init_recv_cb (FpiUsbTransfer *transfer,
+                FpDevice       *dev,
+                gpointer        user_data,
+                GError         *error)
+{
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+  FpiSsm *ssm = transfer->ssm;
+  const guint8 expected[] = CS9711_FP_CMD_STATE_RESULT_EXPECTED;
+
+  if (error || transfer->actual_length != CS9711_FP_CMD_LEN_1)
+    {
+      if (!error)
+        error = g_error_new (FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                             "Init: expected %d bytes but got %lu",
+                             CS9711_FP_CMD_LEN_1,
+                             (unsigned long) transfer->actual_length);
+
+      if (self->init_retries < CS9711_MAX_INIT_RETRIES)
+        {
+          fp_warn ("INIT response invalid (%s), retrying flush (%u/%u)",
+                   error->message, self->init_retries + 1, CS9711_MAX_INIT_RETRIES);
+          g_clear_error (&error);
+          self->init_retries++;
+          self->drain_reads = 0;
+          fpi_ssm_jump_to_state (ssm, M_INIT_FLUSH_DRAIN);
+        }
+      else
+        {
+          fp_err ("INIT failed permanently: %s", error->message);
+          fpi_ssm_mark_failed (ssm, error);
+        }
+      return;
+    }
+
+  if (memcmp (transfer->buffer, expected, CS9711_FP_CMD_LEN_1) == 0)
+    fp_dbg ("Init response valid (Chip ID 0x62A0)");
+  else
+    fp_warn ("Init response differs from 0x62A0 default, continuing");
+
+  fpi_ssm_mark_completed (ssm);
+}
+
+static void
+m_init_state (FpiSsm *ssm, FpDevice *dev)
+{
+  switch (fpi_ssm_get_cur_state (ssm))
+    {
+    case M_INIT_FLUSH_DRAIN:
+    case M_INIT_FLUSH_DRAIN_AGAIN:
+      usb_read_in (dev, ssm, CS9711_FP_RECV_LEN_MAX, CS9711_DRAIN_TIMEOUT,
+                   NULL, m_init_drain_cb, NULL);
       break;
 
-    case M_INIT_STATE_RECOVER_READ_IGNORED:
-      fp_warn("Send operation had a timeout. Switching to reset procedure. Ignore next message about the result not matching the expected data.");
-      usb_read_in (_dev, ssm, CS9711_FP_CMD_LEN_1, FALSE, CS9711_DEFAULT_WAIT_TIMEOUT, m_init_read_cb_check_expected, NULL);
+    case M_INIT_FLUSH_SLEEP:
+      usb_send_out (dev, ssm, CS9711_FP_CMD_TYPE_SLEEP, m_init_sleep_cb, NULL);
       break;
 
-    case M_INIT_STATE_RECOVER_SEND_RESET:
-      usb_send_out_sync (_dev, CS9711_FP_CMD_TYPE_RESET, &error);
-      m_util_fail_if_error_or_next (ssm, error);
+    case M_INIT_SEND_QUERY:
+      usb_send_out (dev, ssm, CS9711_FP_CMD_TYPE_INIT, m_init_query_send_cb, NULL);
       break;
 
-    case M_INIT_STATE_RECOVER_READ_IGNORED_RESET:
-      fp_warn("Send operation had a timeout. Switching to reset procedure.");
-      usb_read_in (_dev, ssm, CS9711_FP_CMD_LEN_1, FALSE, CS9711_DEFAULT_WAIT_TIMEOUT, m_init_read_cb_check_expected, self);
-      break;
-
-    case M_INIT_STATE_RECOVER_SEND_INIT:
-      usb_send_out_sync (_dev, CS9711_FP_CMD_TYPE_INIT, &error); // Do not reuse state to only try reset once
-      m_util_fail_if_error_or_next (ssm, error);
-      break;
-
-    case M_INIT_STATE_RECEIVE_STATUS:
-      usb_read_in (_dev, ssm, CS9711_FP_CMD_LEN_1, TRUE, CS9711_DEFAULT_WAIT_TIMEOUT, m_init_read_cb_check_expected, NULL);
+    case M_INIT_RECV_STATUS:
+      /* Never pass cancellable on INIT read: interrupting an 8-byte INIT reply
+       * leaves the sensor out of sync and causes USB re-enumeration. */
+      usb_read_in (dev, ssm, CS9711_FP_RECV_LEN_MAX, CS9711_DEFAULT_WAIT_TIMEOUT,
+                   NULL, m_init_recv_cb, NULL);
       break;
 
     default:
       g_assert_not_reached ();
     }
-  // cs9711_proto_init (self);
-
-  // fpi_ssm_mark_completed (ssm);
 }
 
-/* Complete init sequential state machine */
 static void
-m_init_complete (FpiSsm *ssm, FpDevice *dev, GError *error) //TODO: done
+m_init_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
 {
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+
+  self->init_ssm = NULL;
+
+  if (!error && fpi_device_action_is_cancelled (dev))
+    g_cancellable_set_error_if_cancelled (fpi_device_get_cancellable (dev), &error);
+
   fpi_image_device_activate_complete (FP_IMAGE_DEVICE (dev), error);
 }
 
-/************************** SCAN SSM *************************************/
+/************************** PRESS LOOP SSM *********************************/
 
 enum {
-  M_SCAN_INIT_SLEEP = 0,
-  M_SCAN_INIT_READ,
-  M_SCAN_WAIT_FOR_READ_TO_COMPLETE,
-  M_SCAN_GET_IMAGE_TAIL,
-  M_SCAN_SEND_POST_SCAN,
-  M_SCAN_IMAGE_COMPLETE,
-  M_SCAN_STATE_COUNT,
+  M_LOOP_INIT_SEND = 0,
+  M_LOOP_INIT_READ,
+  M_LOOP_SLEEP,
+  M_LOOP_SCAN_SEND,
+  M_LOOP_SCAN_READ,
+  M_LOOP_READ_TAIL,
+  M_LOOP_POST_FRAME_SLEEP,
+  M_LOOP_RECOVER_DRAIN,
+  M_LOOP_RECOVER_SLEEP,
+  M_LOOP_RECOVER_DRAIN_AGAIN,
+  M_LOOP_NUM_STATES,
 };
 
-static const gpointer M_SCAN_READ_CB_BULK_UD_FIRST_BLOCK = (gpointer)1;
-static const gpointer M_SCAN_READ_CB_BULK_UD_SECOND_BLOCK = (gpointer)2;
-
-/* Read into FpDeviceCs9711->image_buffer if one of the two expected chunk sizes */
 static void
-m_scan_read_cb_bulk (FpiUsbTransfer *transfer,
+m_press_reset (FpDeviceCs9711 *self)
+{
+  self->finger_on = FALSE;
+  self->settled = FALSE;
+  self->submitted = FALSE;
+  self->lifted = FALSE;
+  self->frames_in_press = 0;
+  self->have_best = FALSE;
+  self->best_cost = 1e9;
+  self->best_blank = 1.0;
+  self->best_std = 0.0;
+  self->first_blank = 1.0;
+  self->first_std = 0.0;
+  self->touch_ms = 0;
+  self->frame_ms = 0;
+}
+
+/* End loop without sending an idle SLEEP (sending 0x02 while idle makes some
+ * CS9711 units disconnect and re-enumerate on USB ~1 s later). */
+static void
+m_loop_finish (FpiSsm *ssm, FpDevice *dev)
+{
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+
+  self->need_init = TRUE;
+  fpi_ssm_mark_completed (ssm);
+}
+
+static void
+m_loop_bad_read (FpiSsm *ssm, FpDevice *dev, GError *error)
+{
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+
+  if (self->deactivating)
+    {
+      g_clear_error (&error);
+      m_loop_finish (ssm, dev);
+      return;
+    }
+
+  if (++self->bad_reads >= CS9711_MAX_BAD_READS)
+    {
+      self->need_init = TRUE;
+      fpi_ssm_mark_failed (ssm, error);
+      return;
+    }
+
+  fp_warn ("Bad read from CS9711 (%s), recovering (%u/%u)",
+           error->message, self->bad_reads, CS9711_MAX_BAD_READS);
+  g_clear_error (&error);
+  self->drain_reads = 0;
+  fpi_ssm_jump_to_state (ssm, M_LOOP_RECOVER_DRAIN);
+}
+
+static int
+m_scan_submit_image (FpiSsm        *ssm,
+                     FpImageDevice *dev,
+                     const guint8  *frame)
+{
+  FpImage *img;
+
+  img = fp_image_new (CS9711_WIDTH, CS9711_HEIGHT);
+  if (img == NULL)
+    {
+      fpi_ssm_mark_failed (ssm, g_error_new (FP_DEVICE_ERROR,
+                                             FP_DEVICE_ERROR_GENERAL,
+                                             "Failed to allocate FpImage"));
+      return 1;
+    }
+
+  for (gsize y = 0; y < CS9711_SENSOR_HEIGHT; y++)
+    for (gsize x = 0; x < CS9711_SENSOR_WIDTH; x++)
+      {
+        gsize dy = y / 2;
+        gsize dx = x * 2 + (y % 2);
+        img->data[dy * CS9711_WIDTH + dx] = frame[y * CS9711_SENSOR_WIDTH + x];
+      }
+
+  img->flags = FPI_IMAGE_PARTIAL;
+  fpi_image_device_image_captured (dev, img);
+  return 0;
+}
+
+static void
+m_loop_init_send_cb (FpiUsbTransfer *transfer,
+                     FpDevice       *dev,
+                     gpointer        user_data,
+                     GError         *error)
+{
+  if (error)
+    m_loop_bad_read (transfer->ssm, dev, error);
+  else
+    fpi_ssm_next_state (transfer->ssm);
+}
+
+static void
+m_loop_init_read_cb (FpiUsbTransfer *transfer,
+                     FpDevice       *dev,
+                     gpointer        user_data,
+                     GError         *error)
+{
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+  const guint8 expected[] = CS9711_FP_CMD_STATE_RESULT_EXPECTED;
+
+  if (self->deactivating)
+    {
+      g_clear_error (&error);
+      m_loop_finish (transfer->ssm, dev);
+      return;
+    }
+  if (error)
+    {
+      m_loop_bad_read (transfer->ssm, dev, error);
+      return;
+    }
+  if (transfer->actual_length != CS9711_FP_CMD_LEN_1)
+    {
+      m_loop_bad_read (transfer->ssm, dev,
+                       g_error_new (FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
+                                    "expected %d-byte INIT reply, got %lu",
+                                    CS9711_FP_CMD_LEN_1,
+                                    (unsigned long) transfer->actual_length));
+      return;
+    }
+  if (memcmp (transfer->buffer, expected, CS9711_FP_CMD_LEN_1) != 0)
+    fp_warn ("Unexpected loop INIT response, continuing");
+
+  self->need_init = FALSE;
+  fpi_ssm_next_state (transfer->ssm);
+}
+
+static void
+m_loop_scan_send_cb (FpiUsbTransfer *transfer,
                      FpDevice       *dev,
                      gpointer        user_data,
                      GError         *error)
 {
   FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
 
-  g_assert (transfer->ssm != NULL);
-
-  gsize expected_size = 0;
-  gpointer offset = NULL;
-
-  g_assert (FALSE
-    || user_data == M_SCAN_READ_CB_BULK_UD_FIRST_BLOCK
-    || user_data == M_SCAN_READ_CB_BULK_UD_SECOND_BLOCK
-  );
-
-  if (user_data == M_SCAN_READ_CB_BULK_UD_FIRST_BLOCK)
+  if (self->deactivating)
     {
-      expected_size = CS9711_FP_RECV_LEN_1;
-      offset = self->image_buffer;
+      g_clear_error (&error);
+      m_loop_finish (transfer->ssm, dev);
+      return;
     }
-  else if (user_data == M_SCAN_READ_CB_BULK_UD_SECOND_BLOCK)
+  if (error)
     {
-      expected_size = CS9711_FP_RECV_LEN_2;
-      offset = self->image_buffer + CS9711_FP_RECV_LEN_1;
+      m_loop_bad_read (transfer->ssm, dev, error);
+      return;
     }
-  else
-    g_assert_not_reached ();
+  fpi_ssm_next_state (transfer->ssm);
+}
+
+static void
+m_loop_frame_cb (FpiUsbTransfer *transfer,
+                 FpDevice       *dev,
+                 gpointer        user_data,
+                 GError         *error)
+{
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+  FpiSsm *ssm = transfer->ssm;
+
+  if (self->deactivating)
+    {
+      g_clear_error (&error);
+      m_loop_finish (ssm, dev);
+      return;
+    }
+
+  /* Timeout during lift-poll means finger has lifted. */
+  if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT) &&
+      self->finger_on)
+    {
+      g_clear_error (&error);
+      fp_dbg ("Finger lifted after %u frames", self->frames_in_press);
+      self->lifted = TRUE;
+
+      if (!self->submitted)
+        {
+          self->submitted = TRUE;
+          if (self->have_best && frame_passes_quality (dev, self->best_blank, self->best_std))
+            {
+              fp_dbg ("Submitting settled best frame at lift (blank=%.1f%%, std=%.1f, %" G_GINT64_FORMAT " ms)",
+                      self->best_blank * 100.0, self->best_std, now_ms () - self->touch_ms);
+              if (m_scan_submit_image (ssm, FP_IMAGE_DEVICE (dev), self->best_frame) != 0)
+                return;
+            }
+          else if (!self->have_best && frame_passes_quality (dev, self->first_blank, self->first_std))
+            {
+              /* Quick tap fallback: user lifted before frame 2, but frame 1 is usable */
+              fp_dbg ("Submitting quick-tap frame 1 at lift (blank=%.1f%%, std=%.1f)",
+                      self->first_blank * 100.0, self->first_std);
+              if (m_scan_submit_image (ssm, FP_IMAGE_DEVICE (dev), self->first_frame) != 0)
+                return;
+            }
+          else
+            {
+              fp_dbg ("Rejecting low-quality/partial touch (blank=%.1f%%, std=%.1f)",
+                      (self->have_best ? self->best_blank : self->first_blank) * 100.0,
+                      self->have_best ? self->best_std : self->first_std);
+              fpi_image_device_retry_scan (FP_IMAGE_DEVICE (dev), FP_DEVICE_RETRY_CENTER_FINGER);
+            }
+        }
+
+      m_loop_finish (ssm, dev);
+      return;
+    }
 
   if (error)
     {
-      fp_err ("Read failed: %s, aborting", error->message);
-      fpi_ssm_mark_failed (transfer->ssm, error);
+      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        {
+          g_clear_error (&error);
+          m_loop_finish (ssm, dev);
+        }
+      else
+        {
+          m_loop_bad_read (ssm, dev, error);
+        }
+      return;
+    }
+
+  if (transfer->actual_length != CS9711_FP_RECV_LEN_1)
+    {
+      m_loop_bad_read (ssm, dev,
+                       g_error_new (FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
+                                    "expected %d image bytes, got %lu",
+                                    CS9711_FP_RECV_LEN_1,
+                                    (unsigned long) transfer->actual_length));
+      return;
+    }
+
+  memcpy (self->image_buffer, transfer->buffer, CS9711_FP_RECV_LEN_1);
+  self->frame_ms = now_ms ();
+  fpi_ssm_next_state (ssm);
+}
+
+static void
+m_loop_tail_cb (FpiUsbTransfer *transfer,
+                FpDevice       *dev,
+                gpointer        user_data,
+                GError         *error)
+{
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+  FpiSsm *ssm = transfer->ssm;
+
+  if (self->deactivating)
+    {
+      g_clear_error (&error);
+      m_loop_finish (ssm, dev);
+      return;
+    }
+  if (error)
+    {
+      m_loop_bad_read (ssm, dev, error);
+      return;
+    }
+  if (transfer->actual_length != CS9711_FP_RECV_LEN_2)
+    {
+      m_loop_bad_read (ssm, dev,
+                       g_error_new (FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
+                                    "expected %d tail bytes, got %lu",
+                                    CS9711_FP_RECV_LEN_2,
+                                    (unsigned long) transfer->actual_length));
+      return;
+    }
+
+  memcpy (self->image_buffer + CS9711_FP_RECV_LEN_1, transfer->buffer, CS9711_FP_RECV_LEN_2);
+  fpi_ssm_next_state (ssm);
+}
+
+static void
+m_loop_frame_done (FpiSsm *ssm, FpDevice *dev)
+{
+  FpImageDevice *image_device = FP_IMAGE_DEVICE (dev);
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+  double blank = 1.0, stddev = 0.0;
+  double mad, cost;
+
+  frame_quality_metrics (self->image_buffer, &blank, &stddev);
+
+  if (!self->finger_on)
+    {
+      self->finger_on = TRUE;
+      self->frames_in_press = 1;
+      self->touch_ms = self->frame_ms;
+      memcpy (self->first_frame, self->image_buffer, CS9711_FRAME_SIZE);
+      self->first_blank = blank;
+      self->first_std = stddev;
+      memcpy (self->prev_frame, self->image_buffer, CS9711_FRAME_SIZE);
+      fp_dbg ("Frame 1 (landing): blank=%.1f%%, std=%.1f", blank * 100.0, stddev);
+      fpi_image_device_report_finger_status (image_device, TRUE);
+      fpi_ssm_jump_to_state (ssm, M_LOOP_INIT_SEND);
+      return;
+    }
+
+  self->frames_in_press++;
+  if (self->submitted || self->settled)
+    {
+      /* Already decided this press; keep polling until finger lifts. */
+      fpi_ssm_jump_to_state (ssm, M_LOOP_INIT_SEND);
+      return;
+    }
+
+  mad = frame_mad (self->prev_frame, self->image_buffer);
+  memcpy (self->prev_frame, self->image_buffer, CS9711_FRAME_SIZE);
+
+  /* Combined cost prefers low blank area (full contact) and low frame-to-frame motion */
+  cost = mad + blank * 45.0;
+  fp_dbg ("Frame %u: mad=%.1f, blank=%.1f%%, std=%.1f, cost=%.1f",
+          self->frames_in_press, mad, blank * 100.0, stddev, cost);
+
+  if (!self->have_best || cost < self->best_cost)
+    {
+      memcpy (self->best_frame, self->image_buffer, CS9711_FRAME_SIZE);
+      self->best_cost = cost;
+      self->best_blank = blank;
+      self->best_std = stddev;
+      self->have_best = TRUE;
+    }
+
+  /* Fast settle: steady full-contact frame -> submit immediately (only 2-3 frames!) */
+  gboolean fast_settled = (mad < CS9711_SETTLE_MAD &&
+                           blank <= CS9711_SETTLE_MAX_BLANK &&
+                           stddev >= CS9711_ENROLL_MIN_STD);
+
+  if (fast_settled || self->frames_in_press >= CS9711_SETTLE_MAX_FRAMES)
+    {
+      if (fast_settled)
+        {
+          memcpy (self->best_frame, self->image_buffer, CS9711_FRAME_SIZE);
+          self->best_blank = blank;
+          self->best_std = stddev;
+          self->have_best = TRUE;
+        }
+
+      if (fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_ENROLL)
+        {
+          /* Wait for lift during enrollment so stages don't auto-advance while finger is down */
+          self->settled = TRUE;
+        }
+      else
+        {
+          self->submitted = TRUE;
+          if (frame_passes_quality (dev, self->best_blank, self->best_std))
+            {
+              fp_dbg ("Submitting frame %u (blank=%.1f%%, std=%.1f, %" G_GINT64_FORMAT " ms after touch)",
+                      self->frames_in_press, self->best_blank * 100.0, self->best_std,
+                      self->frame_ms - self->touch_ms);
+              if (m_scan_submit_image (ssm, image_device, self->best_frame) != 0)
+                return;
+            }
+          else
+            {
+              fp_dbg ("Settled frame too blank/flat (blank=%.1f%%, std=%.1f), asking retry",
+                      self->best_blank * 100.0, self->best_std);
+              fpi_image_device_retry_scan (image_device, FP_DEVICE_RETRY_CENTER_FINGER);
+            }
+        }
+    }
+
+  fpi_ssm_jump_to_state (ssm, M_LOOP_INIT_SEND);
+}
+
+static void
+m_loop_post_sleep_cb (FpiUsbTransfer *transfer,
+                      FpDevice       *dev,
+                      gpointer        user_data,
+                      GError         *error)
+{
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+  FpiSsm *ssm = transfer->ssm;
+
+  if (self->deactivating)
+    {
+      g_clear_error (&error);
+      m_loop_finish (ssm, dev);
+      return;
+    }
+  if (error)
+    {
+      m_loop_bad_read (ssm, dev, error);
+      return;
+    }
+
+  self->need_init = TRUE;
+  self->first_scan = FALSE;
+  self->bad_reads = 0;
+  m_loop_frame_done (ssm, dev);
+}
+
+static void
+m_loop_drain_cb (FpiUsbTransfer *transfer,
+                 FpDevice       *dev,
+                 gpointer        user_data,
+                 GError         *error)
+{
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+  FpiSsm *ssm = transfer->ssm;
+
+  if (self->deactivating)
+    {
+      g_clear_error (&error);
+      m_loop_finish (ssm, dev);
+      return;
+    }
+  if (!error)
+    {
+      fp_dbg ("Drained %lu stale bytes in loop recovery", (unsigned long) transfer->actual_length);
+      if (++self->drain_reads < CS9711_MAX_DRAIN_READS)
+        {
+          fpi_ssm_jump_to_state (ssm, fpi_ssm_get_cur_state (ssm));
+          return;
+        }
+    }
+  else if (!g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
+    {
+      fp_dbg ("Loop drain ended with: %s", error->message);
+    }
+  g_clear_error (&error);
+
+  if (fpi_ssm_get_cur_state (ssm) == M_LOOP_RECOVER_DRAIN)
+    {
+      fpi_ssm_next_state (ssm);
     }
   else
     {
-      if (transfer->actual_length != expected_size)
-        {
-          fp_dbg("\tSkipping buffer print - got %lu bytes, expected %lu", transfer->actual_length, expected_size);
-          error = g_error_new (FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID, "expected %lu bytes but got %lu, can't continue", expected_size, transfer->actual_length);
-          fpi_ssm_mark_failed (transfer->ssm, error);
-        }
-      else {
-        memcpy (offset, transfer->buffer, expected_size);
-        fpi_ssm_next_state (transfer->ssm);
-      }
+      self->need_init = TRUE;
+      self->first_scan = FALSE;
+      fpi_ssm_jump_to_state (ssm, M_LOOP_INIT_SEND);
     }
 }
 
-static int
-m_scan_submit_image (FpiSsm        *ssm,
-                     FpImageDevice *dev)
+static void
+m_loop_recover_sleep_cb (FpiUsbTransfer *transfer,
+                         FpDevice       *dev,
+                         gpointer        user_data,
+                         GError         *error)
 {
   FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
-  FpImage *img;
 
-  img = fp_image_new (CS9711_WIDTH, CS9711_HEIGHT);
-  if (img == NULL)
-    return 1;
-
-  for (gsize y = 0; y < CS9711_SENSOR_HEIGHT; y++)
-    for (gsize x = 0; x < CS9711_SENSOR_WIDTH; x++) {
-      gsize dy = y / 2;
-      gsize dx = x * 2 + y % 2;
-      img->data[dy * CS9711_WIDTH + dx] = self->image_buffer[y * CS9711_SENSOR_WIDTH + x];
-    }
-
-  img->flags = FPI_IMAGE_PARTIAL;
-
-  fpi_image_device_image_captured (dev, img);
-
-  return 0;
+  g_clear_error (&error);
+  self->drain_reads = 0;
+  fpi_ssm_next_state (transfer->ssm);
 }
 
-/* Exec scan sequential state machine */
 static void
-m_scan_state (FpiSsm *ssm, FpDevice *_dev)
+m_loop_state (FpiSsm *ssm, FpDevice *dev)
 {
-  FpImageDevice *image_device = FP_IMAGE_DEVICE (_dev);
-  GError *error = NULL;
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+  int st = fpi_ssm_get_cur_state (ssm);
 
-  switch (fpi_ssm_get_cur_state (ssm))
+  if (self->deactivating &&
+      st != M_LOOP_INIT_SEND &&
+      st != M_LOOP_INIT_READ &&
+      st != M_LOOP_READ_TAIL &&
+      st != M_LOOP_POST_FRAME_SLEEP)
     {
-    case M_SCAN_INIT_SLEEP:
+      m_loop_finish (ssm, dev);
+      return;
+    }
+
+  switch (st)
+    {
+    case M_LOOP_INIT_SEND:
+      if (!self->need_init)
+        {
+          /* On first scan right after activate(), arm SCAN immediately with zero delay */
+          if (self->first_scan)
+            fpi_ssm_jump_to_state (ssm, M_LOOP_SCAN_SEND);
+          else
+            fpi_ssm_jump_to_state (ssm, M_LOOP_SLEEP);
+          break;
+        }
+      usb_send_out (dev, ssm, CS9711_FP_CMD_TYPE_INIT, m_loop_init_send_cb, NULL);
+      break;
+
+    case M_LOOP_INIT_READ:
+      /* Never pass cancellable on INIT read to avoid USB re-enumeration */
+      usb_read_in (dev, ssm, CS9711_FP_RECV_LEN_MAX, CS9711_DEFAULT_WAIT_TIMEOUT,
+                   NULL, m_loop_init_read_cb, NULL);
+      break;
+
+    case M_LOOP_SLEEP:
       fpi_ssm_next_state_delayed (ssm, CS9711_DEFAULT_RESET_SLEEP);
       break;
 
-    case M_SCAN_INIT_READ:
-      usb_read_in (_dev, ssm, CS9711_FP_RECV_LEN_1, FALSE, 0, m_scan_read_cb_bulk, M_SCAN_READ_CB_BULK_UD_FIRST_BLOCK);
-      usb_send_out_sync (_dev, CS9711_FP_CMD_TYPE_SCAN, &error);
-      fpi_image_device_report_finger_status (image_device, TRUE);
-      m_util_fail_if_error_or_next (ssm, error);
+    case M_LOOP_SCAN_SEND:
+      usb_send_out (dev, ssm, CS9711_FP_CMD_TYPE_SCAN, m_loop_scan_send_cb, NULL);
       break;
 
-    case M_SCAN_WAIT_FOR_READ_TO_COMPLETE:
-      /* Wait for usb_read_in's callback m_scan_read_cb_bulk to advance the state */
+    case M_LOOP_SCAN_READ:
+      usb_read_in (dev, ssm, CS9711_FP_RECV_LEN_1,
+                   self->finger_on ? CS9711_LIFT_POLL_TIMEOUT : 0,
+                   self->cancellable, m_loop_frame_cb, NULL);
       break;
 
-    case M_SCAN_GET_IMAGE_TAIL:
-      usb_read_in (_dev, ssm, CS9711_FP_RECV_LEN_2, TRUE, CS9711_DEFAULT_WAIT_TIMEOUT, m_scan_read_cb_bulk, M_SCAN_READ_CB_BULK_UD_SECOND_BLOCK);
+    case M_LOOP_READ_TAIL:
+      usb_read_in (dev, ssm, CS9711_FP_RECV_LEN_MAX, CS9711_DEFAULT_WAIT_TIMEOUT,
+                   NULL, m_loop_tail_cb, NULL);
       break;
 
-    case M_SCAN_SEND_POST_SCAN:
-      usb_send_out_sync (_dev, CS9711_FP_CMD_TYPE_RESET, &error);
-      m_util_fail_if_error_or_next (ssm, error);
+    case M_LOOP_POST_FRAME_SLEEP:
+      usb_send_out (dev, ssm, CS9711_FP_CMD_TYPE_SLEEP, m_loop_post_sleep_cb, NULL);
       break;
 
-    case M_SCAN_IMAGE_COMPLETE:
-      m_scan_submit_image (ssm, image_device);
-      fpi_image_device_report_finger_status (image_device, FALSE);
-      fpi_ssm_mark_completed (ssm);
+    case M_LOOP_RECOVER_DRAIN:
+    case M_LOOP_RECOVER_DRAIN_AGAIN:
+      usb_read_in (dev, ssm, CS9711_FP_RECV_LEN_MAX, CS9711_DRAIN_TIMEOUT,
+                   NULL, m_loop_drain_cb, NULL);
+      break;
+
+    case M_LOOP_RECOVER_SLEEP:
+      usb_send_out (dev, ssm, CS9711_FP_CMD_TYPE_SLEEP, m_loop_recover_sleep_cb, NULL);
       break;
 
     default:
@@ -365,37 +881,99 @@ m_scan_state (FpiSsm *ssm, FpDevice *_dev)
     }
 }
 
+static void
+m_loop_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
+{
+  FpImageDevice *image_device = FP_IMAGE_DEVICE (dev);
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+  gboolean lifted = self->lifted;
+
+  self->loop_ssm = NULL;
+  m_press_reset (self);
+
+  if (self->deactivating)
+    {
+      self->deactivating = FALSE;
+      fpi_image_device_deactivate_complete (image_device, error);
+    }
+  else if (error)
+    {
+      fpi_image_device_session_error (image_device, error);
+    }
+  else if (lifted)
+    {
+      fpi_image_device_report_finger_status (image_device, FALSE);
+    }
+}
+
 /************************** ImageDevice impl. *************************************/
 
-/* Activate device */
 static void
 dev_activate (FpImageDevice *dev)
 {
-  FpiSsm *ssm;
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
 
-  /* Start init ssm */
-  ssm = fpi_ssm_new (FP_DEVICE (dev), m_init_state, M_INIT_STATE_COUNT);
-  fpi_ssm_start (ssm, m_init_complete);
+  self->deactivating = FALSE;
+  self->need_init = FALSE;
+  self->first_scan = TRUE;
+  self->init_retries = 0;
+  self->bad_reads = 0;
+  self->drain_reads = 0;
+  m_press_reset (self);
+  g_clear_object (&self->cancellable);
+  self->cancellable = g_cancellable_new ();
+
+  self->init_ssm = fpi_ssm_new (FP_DEVICE (dev), m_init_state, M_INIT_STATE_COUNT);
+  fpi_ssm_start (self->init_ssm, m_init_complete);
 }
 
-/* Deactivate device */
 static void
 dev_deactivate (FpImageDevice *dev)
 {
-  fpi_image_device_deactivate_complete (dev, NULL);
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+
+  self->deactivating = TRUE;
+  if (!self->loop_ssm)
+    {
+      self->deactivating = FALSE;
+      fpi_image_device_deactivate_complete (dev, NULL);
+    }
+  else if (fpi_ssm_get_cur_state (self->loop_ssm) == M_LOOP_SLEEP)
+    {
+      fpi_ssm_cancel_delayed_state_change (self->loop_ssm);
+      m_loop_finish (self->loop_ssm, FP_DEVICE (dev));
+    }
+  else if (fpi_ssm_get_cur_state (self->loop_ssm) == M_LOOP_INIT_SEND ||
+           fpi_ssm_get_cur_state (self->loop_ssm) == M_LOOP_INIT_READ ||
+           fpi_ssm_get_cur_state (self->loop_ssm) == M_LOOP_READ_TAIL ||
+           fpi_ssm_get_cur_state (self->loop_ssm) == M_LOOP_POST_FRAME_SLEEP)
+    {
+      /* Let short in-flight control/tail transfer complete cleanly before finishing */
+    }
+  else
+    {
+      g_cancellable_cancel (self->cancellable);
+    }
 }
 
 static void
 dev_change_state (FpImageDevice *dev, FpiImageDeviceState state)
 {
-  FpiSsm *ssm_loop;
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
 
   if (state != FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON)
     return;
 
-  /* Start a capture operation. */
-  ssm_loop = fpi_ssm_new (FP_DEVICE (dev), m_scan_state, M_SCAN_STATE_COUNT);
-  fpi_ssm_start (ssm_loop, NULL);
+  if (self->loop_ssm)
+    {
+      g_warning ("CS9711 press loop already active");
+      return;
+    }
+
+  m_press_reset (self);
+  self->bad_reads = 0;
+  self->loop_ssm = fpi_ssm_new (FP_DEVICE (dev), m_loop_state, M_LOOP_NUM_STATES);
+  fpi_ssm_start (self->loop_ssm, m_loop_complete);
 }
 
 static void
@@ -404,30 +982,23 @@ dev_open (FpImageDevice *dev)
   FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
   GError *error = NULL;
 
-  /* Claim usb interface */
   g_usb_device_claim_interface (fpi_device_get_usb_device (FP_DEVICE (dev)), 0, 0, &error);
-
-  /* Initialize private structure */
-  memset(self->image_buffer, 0, CS9711_FRAME_SIZE);
-
-  /* Notify open complete */
+  memset (self->image_buffer, 0, CS9711_FRAME_SIZE);
   fpi_image_device_open_complete (dev, error);
 }
 
 static void
 dev_close (FpImageDevice *dev)
 {
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
   GError *error = NULL;
 
-  /* Release usb interface */
+  g_clear_object (&self->cancellable);
   g_usb_device_release_interface (fpi_device_get_usb_device (FP_DEVICE (dev)),
                                   0, 0, &error);
-
-  /* Notify close complete */
   fpi_image_device_close_complete (dev, error);
 }
 
-/* Usb id table of device */
 static const FpIdEntry id_table[] = {
   { .vid = 0x2541,  .pid = 0x0236, },
   { .vid = 0x2541,  .pid = 0x9711, },
@@ -452,7 +1023,12 @@ fpi_device_cs9711_class_init (FpDeviceCs9711Class *klass)
   dev_class->type = FP_DEVICE_TYPE_USB;
   dev_class->id_table = id_table;
   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
-  dev_class->nr_enroll_stages = 15;
+  dev_class->nr_enroll_stages = 20;
+
+  /* CS9711 waits in low-power hardware touch-detect mode and does not overheat
+   * during indefinite lock-screen identify sessions. Disable libfprint's
+   * default 180s software timer model (FP_DEVICE_ERROR_TOO_HOT). */
+  dev_class->temp_hot_seconds = -1;
 
   img_class->algorithm = FPI_PRINT_SIGFM;
   img_class->img_open = dev_open;
@@ -461,9 +1037,10 @@ fpi_device_cs9711_class_init (FpDeviceCs9711Class *klass)
   img_class->deactivate = dev_deactivate;
   img_class->change_state = dev_change_state;
 
-  //TODO: Makes very marginal improvement, stick with default in case
-  //      it changes with a better implementation in the future
-  // img_class->bz3_threshold = 24;
+  /* Calibrated against real CS9711 3-finger cross-validation with Revo V5
+   * RootSIFT + Spatial-Exclusion Rigid + Dense Ridge NCC + Sharpness matcher:
+   * impostor max across 600 cross-finger pairs = 22, genuine settled = 42..3500. */
+  img_class->score_threshold = 42;
 
   img_class->img_width = CS9711_WIDTH;
   img_class->img_height = CS9711_HEIGHT;

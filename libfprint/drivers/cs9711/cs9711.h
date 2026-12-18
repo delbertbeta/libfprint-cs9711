@@ -35,6 +35,37 @@ struct _FpDeviceCs9711
   FpImageDevice parent;
 
   unsigned char image_buffer[CS9711_FRAME_SIZE];
+
+  /* Active state machines & cancellation */
+  FpiSsm       *init_ssm;
+  FpiSsm       *loop_ssm;
+  GCancellable *cancellable;
+  gboolean      deactivating;
+  gboolean      need_init;
+  gboolean      first_scan;
+  guint         init_retries;
+  guint         bad_reads;
+  guint         drain_reads;
+
+  /* Press loop & frame settling */
+  gboolean      finger_on;
+  gboolean      settled;
+  gboolean      submitted;
+  gboolean      lifted;
+  guint         frames_in_press;
+  gint64        touch_ms;
+  gint64        frame_ms;
+
+  unsigned char first_frame[CS9711_FRAME_SIZE];
+  double        first_blank;
+  double        first_std;
+
+  unsigned char prev_frame[CS9711_FRAME_SIZE];
+  unsigned char best_frame[CS9711_FRAME_SIZE];
+  double        best_cost;
+  double        best_blank;
+  double        best_std;
+  gboolean      have_best;
 };
 
 G_DECLARE_FINAL_TYPE (FpDeviceCs9711, fpi_device_cs9711, FPI, DEVICE_CS9711, FpImageDevice)
