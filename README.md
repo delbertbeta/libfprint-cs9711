@@ -34,6 +34,17 @@ Replaces the buggy stock SIGFM matcher (`match::operator<` duplicate-dropping bu
 
 ## Build & Install
 
+### Arch Linux / CachyOS / Manjaro / EndeavourOS (`PKGBUILD`)
+
+```bash
+git clone https://github.com/delbertbeta/libfprint-cs9711.git
+cd libfprint-cs9711/packaging/arch
+makepkg -si
+sudo systemctl restart fprintd
+```
+
+### Generic Linux (Meson / Ninja)
+
 ```bash
 meson setup build \
   -Ddrivers=cs9711 \

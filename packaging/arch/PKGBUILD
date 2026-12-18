@@ -1,0 +1,39 @@
+# Maintainer: delbertbeta <delbertbeta@live.com>
+pkgname=libfprint-chipsailing-cs9711-git
+pkgver=r1869.012e39a
+pkgrel=1
+pkgdesc='Enhanced libfprint driver for Chipsailing CS9711 (2541:0236/9711): no fake thermal timeout, async press-loop settling, RootSIFT + 2D Rigid + Dense Ridge NCC'
+arch=('x86_64')
+url='https://github.com/delbertbeta/libfprint-cs9711'
+license=('LGPL-2.1-or-later')
+depends=('glibc' 'gcc-libs' 'glib2' 'libgusb' 'opencv')
+makedepends=('git' 'meson' 'ninja' 'pkgconf' 'doctest')
+optdepends=('fprintd: fingerprint enrollment and verification')
+provides=('libfprint' 'libfprint-2.so=2-64')
+conflicts=('libfprint' 'cs9711-fingerprint-git')
+source=('libfprint-cs9711::git+https://github.com/delbertbeta/libfprint-cs9711.git#branch=main')
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "$srcdir/libfprint-cs9711"
+    printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+    arch-meson "$srcdir/libfprint-cs9711" "$srcdir/build" \
+        -Ddrivers=cs9711 \
+        -Dudev_rules=disabled -Dudev_hwdb=disabled \
+        -Ddoc=false -Dinstalled-tests=false -Dgtk-examples=false \
+        -Dintrospection=false
+    meson compile -C "$srcdir/build"
+}
+
+check() {
+    "$srcdir/build/libfprint/sigfm/sigfm-tests"
+    meson test -C "$srcdir/build" --no-rebuild --print-errorlogs \
+        fpi-device fpi-ssm fpi-assembling
+}
+
+package() {
+    DESTDIR="$pkgdir" meson install -C "$srcdir/build" --no-rebuild
+}
