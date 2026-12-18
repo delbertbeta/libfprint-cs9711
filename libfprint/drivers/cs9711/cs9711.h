@@ -42,6 +42,7 @@ struct _FpDeviceCs9711
   GCancellable *cancellable;
   gboolean      deactivating;
   gboolean      need_init;
+  gboolean      scan_armed;
   gboolean      first_scan;
   guint         init_retries;
   guint         bad_reads;

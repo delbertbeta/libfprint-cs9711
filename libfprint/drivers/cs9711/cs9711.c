@@ -40,15 +40,15 @@ G_DEFINE_TYPE (FpDeviceCs9711, fpi_device_cs9711, FP_TYPE_IMAGE_DEVICE)
 #define CS9711_DEFAULT_RESET_SLEEP  100
 #define CS9711_DRAIN_TIMEOUT        50
 #define CS9711_MAX_DRAIN_READS      4
-#define CS9711_LIFT_POLL_TIMEOUT    300
+#define CS9711_LIFT_POLL_TIMEOUT    180
 #define CS9711_MAX_INIT_RETRIES     2
 #define CS9711_MAX_BAD_READS        3
 
 #ifndef CS9711_SETTLE_MAD
-#define CS9711_SETTLE_MAD 6.0
+#define CS9711_SETTLE_MAD 8.0
 #endif
 #ifndef CS9711_SETTLE_MAX_FRAMES
-#define CS9711_SETTLE_MAX_FRAMES 4
+#define CS9711_SETTLE_MAX_FRAMES 3
 #endif
 
 #define CS9711_SEND_ENDPOINT    0x01
@@ -67,11 +67,11 @@ G_DEFINE_TYPE (FpDeviceCs9711, fpi_device_cs9711, FP_TYPE_IMAGE_DEVICE)
 
 /* Blank/quality gates on 68x118 8-bit grayscale frame */
 #define CS9711_BLANK_PIXEL_THRESH   235
-#define CS9711_SETTLE_MAX_BLANK     0.15
+#define CS9711_SETTLE_MAX_BLANK     0.20
 #define CS9711_VERIFY_MAX_BLANK     0.55
-#define CS9711_ENROLL_MAX_BLANK     0.38
+#define CS9711_ENROLL_MAX_BLANK     0.42
 #define CS9711_VERIFY_MIN_STD       12.0
-#define CS9711_ENROLL_MIN_STD       14.0
+#define CS9711_ENROLL_MIN_STD       13.0
 
 /************************** HELPERS *************************************/
 
@@ -360,6 +360,7 @@ enum {
   M_LOOP_SCAN_READ,
   M_LOOP_READ_TAIL,
   M_LOOP_POST_FRAME_SLEEP,
+  M_LOOP_LIFT_STOP_SCAN,
   M_LOOP_RECOVER_DRAIN,
   M_LOOP_RECOVER_SLEEP,
   M_LOOP_RECOVER_DRAIN_AGAIN,
@@ -517,7 +518,68 @@ m_loop_scan_send_cb (FpiUsbTransfer *transfer,
       m_loop_bad_read (transfer->ssm, dev, error);
       return;
     }
+  self->scan_armed = TRUE;
   fpi_ssm_next_state (transfer->ssm);
+}
+
+static void
+m_loop_lift_submit_and_finish (FpiSsm *ssm, FpDevice *dev)
+{
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+
+  self->lifted = TRUE;
+  if (!self->submitted)
+    {
+      self->submitted = TRUE;
+      if (self->have_best && frame_passes_quality (dev, self->best_blank, self->best_std))
+        {
+          fp_dbg ("Submitting settled best frame at lift (blank=%.1f%%, std=%.1f, %" G_GINT64_FORMAT " ms)",
+                  self->best_blank * 100.0, self->best_std, now_ms () - self->touch_ms);
+          if (m_scan_submit_image (ssm, FP_IMAGE_DEVICE (dev), self->best_frame) != 0)
+            return;
+        }
+      else if (!self->have_best && frame_passes_quality (dev, self->first_blank, self->first_std))
+        {
+          fp_dbg ("Submitting quick-tap frame 1 at lift (blank=%.1f%%, std=%.1f)",
+                  self->first_blank * 100.0, self->first_std);
+          if (m_scan_submit_image (ssm, FP_IMAGE_DEVICE (dev), self->first_frame) != 0)
+            return;
+        }
+      else
+        {
+          fp_dbg ("Rejecting low-quality/partial touch (blank=%.1f%%, std=%.1f)",
+                  (self->have_best ? self->best_blank : self->first_blank) * 100.0,
+                  self->have_best ? self->best_std : self->first_std);
+          fpi_image_device_retry_scan (FP_IMAGE_DEVICE (dev), FP_DEVICE_RETRY_CENTER_FINGER);
+        }
+    }
+
+  m_loop_finish (ssm, dev);
+}
+
+static void
+m_loop_lift_stop_cb (FpiUsbTransfer *transfer,
+                     FpDevice       *dev,
+                     gpointer        user_data,
+                     GError         *error)
+{
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+  FpiSsm *ssm = transfer->ssm;
+
+  self->scan_armed = FALSE;
+  if (error)
+    {
+      fp_dbg ("Post-lift SLEEP returned: %s", error->message);
+      g_clear_error (&error);
+    }
+
+  if (self->deactivating)
+    {
+      m_loop_finish (ssm, dev);
+      return;
+    }
+
+  m_loop_lift_submit_and_finish (ssm, dev);
 }
 
 static void
@@ -532,46 +594,24 @@ m_loop_frame_cb (FpiUsbTransfer *transfer,
   if (self->deactivating)
     {
       g_clear_error (&error);
-      m_loop_finish (ssm, dev);
+      if (self->scan_armed)
+        fpi_ssm_jump_to_state (ssm, M_LOOP_LIFT_STOP_SCAN);
+      else
+        m_loop_finish (ssm, dev);
       return;
     }
 
-  /* Timeout during lift-poll means finger has lifted. */
+  /* Timeout during lift-poll means finger has lifted. Send SLEEP (0x02) to
+   * disarm the timed-out SCAN so the next INIT never receives a stale 8KB frame. */
   if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT) &&
       self->finger_on)
     {
       g_clear_error (&error);
-      fp_dbg ("Finger lifted after %u frames", self->frames_in_press);
-      self->lifted = TRUE;
-
-      if (!self->submitted)
-        {
-          self->submitted = TRUE;
-          if (self->have_best && frame_passes_quality (dev, self->best_blank, self->best_std))
-            {
-              fp_dbg ("Submitting settled best frame at lift (blank=%.1f%%, std=%.1f, %" G_GINT64_FORMAT " ms)",
-                      self->best_blank * 100.0, self->best_std, now_ms () - self->touch_ms);
-              if (m_scan_submit_image (ssm, FP_IMAGE_DEVICE (dev), self->best_frame) != 0)
-                return;
-            }
-          else if (!self->have_best && frame_passes_quality (dev, self->first_blank, self->first_std))
-            {
-              /* Quick tap fallback: user lifted before frame 2, but frame 1 is usable */
-              fp_dbg ("Submitting quick-tap frame 1 at lift (blank=%.1f%%, std=%.1f)",
-                      self->first_blank * 100.0, self->first_std);
-              if (m_scan_submit_image (ssm, FP_IMAGE_DEVICE (dev), self->first_frame) != 0)
-                return;
-            }
-          else
-            {
-              fp_dbg ("Rejecting low-quality/partial touch (blank=%.1f%%, std=%.1f)",
-                      (self->have_best ? self->best_blank : self->first_blank) * 100.0,
-                      self->have_best ? self->best_std : self->first_std);
-              fpi_image_device_retry_scan (FP_IMAGE_DEVICE (dev), FP_DEVICE_RETRY_CENTER_FINGER);
-            }
-        }
-
-      m_loop_finish (ssm, dev);
+      fp_dbg ("Finger lifted after %u frames; disarming SCAN", self->frames_in_press);
+      if (self->scan_armed)
+        fpi_ssm_jump_to_state (ssm, M_LOOP_LIFT_STOP_SCAN);
+      else
+        m_loop_lift_submit_and_finish (ssm, dev);
       return;
     }
 
@@ -580,7 +620,10 @@ m_loop_frame_cb (FpiUsbTransfer *transfer,
       if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
         {
           g_clear_error (&error);
-          m_loop_finish (ssm, dev);
+          if (self->scan_armed)
+            fpi_ssm_jump_to_state (ssm, M_LOOP_LIFT_STOP_SCAN);
+          else
+            m_loop_finish (ssm, dev);
         }
       else
         {
@@ -688,10 +731,11 @@ m_loop_frame_done (FpiSsm *ssm, FpDevice *dev)
       self->have_best = TRUE;
     }
 
-  /* Fast settle: steady full-contact frame -> submit immediately (only 2-3 frames!) */
-  gboolean fast_settled = (mad < CS9711_SETTLE_MAD &&
-                           blank <= CS9711_SETTLE_MAX_BLANK &&
-                           stddev >= CS9711_ENROLL_MIN_STD);
+  /* Fast settle: frame 2+ is already ~170ms after first touch. Accept immediately
+   * if full-contact & crisp, or if two consecutive frames agree. */
+  gboolean fast_settled = (blank <= CS9711_SETTLE_MAX_BLANK &&
+                           stddev >= CS9711_ENROLL_MIN_STD &&
+                           (self->frames_in_press >= 2 && (mad < CS9711_SETTLE_MAD || blank <= 0.08)));
 
   if (fast_settled || self->frames_in_press >= CS9711_SETTLE_MAX_FRAMES)
     {
@@ -752,6 +796,7 @@ m_loop_post_sleep_cb (FpiUsbTransfer *transfer,
       return;
     }
 
+  self->scan_armed = FALSE;
   self->need_init = TRUE;
   self->first_scan = FALSE;
   self->bad_reads = 0;
@@ -808,6 +853,7 @@ m_loop_recover_sleep_cb (FpiUsbTransfer *transfer,
 {
   FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
 
+  self->scan_armed = FALSE;
   g_clear_error (&error);
   self->drain_reads = 0;
   fpi_ssm_next_state (transfer->ssm);
@@ -823,7 +869,8 @@ m_loop_state (FpiSsm *ssm, FpDevice *dev)
       st != M_LOOP_INIT_SEND &&
       st != M_LOOP_INIT_READ &&
       st != M_LOOP_READ_TAIL &&
-      st != M_LOOP_POST_FRAME_SLEEP)
+      st != M_LOOP_POST_FRAME_SLEEP &&
+      st != M_LOOP_LIFT_STOP_SCAN)
     {
       m_loop_finish (ssm, dev);
       return;
@@ -867,6 +914,10 @@ m_loop_state (FpiSsm *ssm, FpDevice *dev)
 
     case M_LOOP_POST_FRAME_SLEEP:
       usb_send_out (dev, ssm, CS9711_FP_CMD_TYPE_SLEEP, m_loop_post_sleep_cb, NULL);
+      break;
+
+    case M_LOOP_LIFT_STOP_SCAN:
+      usb_send_out (dev, ssm, CS9711_FP_CMD_TYPE_SLEEP, m_loop_lift_stop_cb, NULL);
       break;
 
     case M_LOOP_RECOVER_DRAIN:
@@ -918,6 +969,7 @@ dev_activate (FpImageDevice *dev)
 
   self->deactivating = FALSE;
   self->need_init = FALSE;
+  self->scan_armed = FALSE;
   self->first_scan = TRUE;
   self->init_retries = 0;
   self->bad_reads = 0;
@@ -949,7 +1001,8 @@ dev_deactivate (FpImageDevice *dev)
   else if (fpi_ssm_get_cur_state (self->loop_ssm) == M_LOOP_INIT_SEND ||
            fpi_ssm_get_cur_state (self->loop_ssm) == M_LOOP_INIT_READ ||
            fpi_ssm_get_cur_state (self->loop_ssm) == M_LOOP_READ_TAIL ||
-           fpi_ssm_get_cur_state (self->loop_ssm) == M_LOOP_POST_FRAME_SLEEP)
+           fpi_ssm_get_cur_state (self->loop_ssm) == M_LOOP_POST_FRAME_SLEEP ||
+           fpi_ssm_get_cur_state (self->loop_ssm) == M_LOOP_LIFT_STOP_SCAN)
     {
       /* Let short in-flight control/tail transfer complete cleanly before finishing */
     }
@@ -1026,7 +1079,7 @@ fpi_device_cs9711_class_init (FpDeviceCs9711Class *klass)
   dev_class->type = FP_DEVICE_TYPE_USB;
   dev_class->id_table = id_table;
   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
-  dev_class->nr_enroll_stages = 20;
+  dev_class->nr_enroll_stages = 15;
 
   /* CS9711 waits in low-power hardware touch-detect mode and does not overheat
    * during indefinite lock-screen identify sessions. Disable libfprint's
