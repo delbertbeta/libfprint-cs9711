@@ -1,5 +1,5 @@
 # Maintainer: delbertbeta <delbertbeta@live.com>
-pkgname=libfprint-chipsailing-cs9711-git
+pkgname=libfprint-cs9711-revo-git
 pkgver=r1869.012e39a
 pkgrel=1
 pkgdesc='Enhanced libfprint driver for Chipsailing CS9711 (2541:0236/9711): no fake thermal timeout, async press-loop settling, RootSIFT + 2D Rigid + Dense Ridge NCC'
@@ -10,7 +10,7 @@ depends=('glibc' 'gcc-libs' 'glib2' 'libgusb' 'opencv')
 makedepends=('git' 'meson' 'ninja' 'pkgconf' 'doctest')
 optdepends=('fprintd: fingerprint enrollment and verification')
 provides=('libfprint' 'libfprint-2.so=2-64')
-conflicts=('libfprint' 'cs9711-fingerprint-git')
+conflicts=('libfprint' 'cs9711-fingerprint-git' 'libfprint-chipsailing-cs9711-git' 'libfprint-cs9711-git')
 source=('libfprint-cs9711::git+https://github.com/delbertbeta/libfprint-cs9711.git#branch=main')
 sha256sums=('SKIP')
 
